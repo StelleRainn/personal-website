@@ -46,8 +46,15 @@ try {
   }
   await visit('/')
   await page.waitForURL('/home')
-  await page.getByRole('link', { name: '桂ICP备2026014459号' }).waitFor()
-  await page.getByRole('link', { name: '桂公网安备45012402000043号' }).waitFor()
+  const filings = [
+    ['桂ICP备2026014459号', 'https://beian.miit.gov.cn/'],
+    ['桂公网安备45012402000043号', 'https://beian.mps.gov.cn/#/query/webSearch?code=45012402000043']
+  ]
+  for (const [name, href] of filings) {
+    const link = page.getByRole('link', { name, exact: true })
+    await link.waitFor()
+    assert.equal(await link.getAttribute('href'), href, name)
+  }
   assert.deepEqual(assets, new Set(['script', 'stylesheet']))
   assert.equal((await page.request.get('/assets/ci-missing.js')).status(), 404)
   log('OK home, filing links, JS/CSS and missing asset handling')

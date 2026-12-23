@@ -41,6 +41,12 @@ bash scripts/check-image.sh
 
 网关预检用一次性自签证书验证首次签发和正式 HTTPS 两份配置。主站检查使用临时容器和本机随机端口，验证首页备案链接、深层路由、真实脚本和样式、缺失资源的 404，并点击五个作品的「在线体验」。跳转在本机拦截，只验证目标路径，不访问线上子站。容器在脚本退出时清理，镜像保留在构建机器上。
 
+## 2026-12-23 试验记录
+
+- [首次 GitHub Actions 运行](https://github.com/StelleRainn/personal-website/actions/runs/51365053348)完成两份网关配置预检、依赖安装、只读 lint、主站 amd64 镜像构建及浏览器测试。ESLint 有 7 个既有警告，0 个错误。
+- 用本机临时镜像仓库和独立网络演练。部署目录只有原 Compose 文件和一份覆盖配置，覆盖镜像引用、容器名、网络及测试端口。使用 `--no-build --no-deps --pull always` 按 digest 切换主站，容器无源码挂载。把脚本请求故意改为返回 HTTP 200 的 HTML 后，浏览器检查失败。按原 digest 恢复后检查通过。
+- 这次演练的构建和部署共用本机 Docker 引擎，检验的是部署目录可以没有 Git 仓库，以及版本切换可行。临时演练脚本未接入生产。阿里云推拉、远端凭据、自动回滚和跨主机可达性仍需独立验证。
+
 ## 上线前仍需验证
 
 - 现用阿里云 ACR 个人版定位为开发测试，无 SLA，也不提供 OpenAPI。先用标准镜像推拉验证链路，正式切换前确认仓库用途、连通性、权限和保留策略。[阿里云说明](https://help.aliyun.com/zh/acr/user-guide/create-a-container-registry-personal-edition-instance/)
