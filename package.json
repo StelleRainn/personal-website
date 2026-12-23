@@ -13,6 +13,9 @@
     "lint": "eslint . --fix",
     "lint:check": "eslint . --no-fix",
     "smoke": "node scripts/smoke.mjs",
+    "release": "python3 scripts/website.py",
+    "stage:website": "\"$HOME/.local/share/stellerainn-release/venv/bin/python\" -I scripts/publish_trial.py",
+    "test:release": "python3 -u scripts/test-release.py",
     "format": "prettier --write src/"
   },
   "dependencies": {

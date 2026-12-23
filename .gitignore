@@ -34,3 +34,7 @@ coverage
 # Certbot runtime data and private keys
 /deploy/certbot/conf/
 /deploy/certbot/www/
+
+# Host-local release state, including the pinned rollback digest
+/docker-compose.override.yml
+/.website-release-*

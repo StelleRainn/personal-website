@@ -50,6 +50,10 @@ jobs:
         if: steps.scope.outputs.infra == 'true'
         run: bash scripts/check-deploy.sh
 
+      - name: Rehearse website deployment and rollback in an isolated Compose project
+        if: steps.scope.outputs.infra == 'true'
+        run: python3 -u scripts/test-release.py
+
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: steps.scope.outputs.site == 'true'
         with:
@@ -71,12 +75,13 @@ jobs:
         if: >-
           github.event_name == 'push' &&
           github.repository == 'StelleRainn/personal-website' &&
+          github.actor == github.repository_owner &&
           github.ref == 'refs/heads/codex/website-ci' &&
           startsWith(github.event.head_commit.message, 'ci(acr-test):') &&
           steps.scope.outputs.site == 'true'
         timeout-minutes: 7
         env:
-          ACR_TRIAL_BEARER: ${{ secrets.ACR_TRIAL_BEARER }}
+          ACR_TRIAL_BEARER: ${{ secrets[format('ACR_TRIAL_{0}', github.sha)] }}
         run: |
           set -euo pipefail
           token=${ACR_TRIAL_BEARER:?Missing short-lived ACR authorization}
@@ -98,3 +103,5 @@ jobs:
           digest=$(cat "$RUNNER_TEMP/website.digest")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'ACR_TEST_TAG=%s\nACR_TEST_DIGEST=%s\n' "$tag" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '\nPreview only from the operator workstation\n\n`pnpm release deploy %s %s`\n' \
+            "$digest" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,6 @@
 # 主站 CI/CD 试点
 
-2026-12-23 · 先在独立分支验证构建与页面。生产发布仍按现行维护手册执行。
+2026-12-23 · 试验分支已支持按 digest 发布、回滚和中断恢复。生产尚未切换。
 
 ## 为什么保留 Gitee
 
@@ -17,7 +17,25 @@
 | Compose、共享网关、证书、巡检、备份 | 校验配置和脚本，网关使用临时证书在隔离容器内预检 | 单独确认部署，保留原配置 |
 | 同时改主站和共享配置 | 两类检查都执行 | 核对 Gitee 与目标提交一致，人工决定应用顺序 |
 
-提交标题只作说明。改了 `src/staticData/notification.js` 的文档提交也要构建。新增维护脚本时要先核对 ECS 同名文件，避免覆盖现场版本。
+日常检查只按文件判断。改了 `src/staticData/notification.js` 的文档提交也要构建。新增维护脚本时先核对 ECS 同名文件，避免覆盖现场版本。
+
+## 主站试点操作
+
+仅从已审查的工作区运行。GitHub Actions 负责构建并推送测试镜像，操作员用已登录的 Workbench 批准目标版本。ECS 不需要访问 GitHub。
+
+1. **生成候选镜像。** 在干净的 `codex/website-ci` 分支，用 `ci(acr-test):` 开头的本地提交执行 `pnpm stage:website`。它会推送该分支。需要 GitHub 仓库密钥管理权限和本机 ACR 的 Docker 登录。脚本只交给 Actions 一份主站仓库的短期授权，任务入队后移除临时密钥。其他提交仍正常 `git push`。
+2. **预览。** 复制成功运行摘要中的 `pnpm release deploy <digest> <完整提交 SHA>`。默认只读，核对 ECS、当前稳定版本和目标镜像。候选未缓存时只读取仓库元数据。
+3. **批准。** 确认要切换主站后再执行预览输出的命令，其中 `--apply` 后是预期的当前稳定 digest。会短暂重建主站容器，保留网关和其他作品。期间不要并行执行手工 Compose 操作。
+4. **故障处理。** 验收失败会自动恢复上一版并返回失败。用 `pnpm release rollback` 预览手动回退。异常中断后先检查现场，再用 `pnpm release recover` 预览恢复。两者同样需要显式批准。已失败的 digest 不会重复部署。
+
+首次准备发布工具时在 Mac 上运行以下命令，已有环境可跳过。
+
+```sh
+python3 -m venv "$HOME/.local/share/stellerainn-release/venv"
+"$HOME/.local/share/stellerainn-release/venv/bin/python" -m pip install -r scripts/requirements-publish.txt
+```
+
+部署脚本通过 Workbench 直接执行。正式切换后，ECS 的 `docker-compose.override.yml` 会固定主站镜像并记录上一版、失败及中断状态。已有自定义覆盖文件会阻断操作。不要删除该文件或用旧的 `frontend-latest` 流程覆盖。可用 `pnpm test:release` 在本机隔离演练，演练不访问 ECS。
 
 ## 分步验收
 
@@ -53,7 +71,7 @@ bash scripts/check-image.sh
 
 - 测试标签 `ci-test-67a657f9432b-51369047915-1`
 - 三端一致的 digest `sha256:13c0c65968c1fb7f09a50fbaa5239cc3138f40a3b666cc2c3682c53374ac6c6e`
-- 只在 `codex/website-ci` 推送时，提交标题以 `ci(acr-test):` 开头且本次确实构建主站，才执行测试推送。需提前配置仅限该仓库的短期 `ACR_TRIAL_BEARER`，本次临时密钥已移除。普通提交和 PR 不触发推送。
+- 首次试验的临时密钥已移除。后续使用按提交命名的短期密钥，仅仓库所有者在试验分支显式触发时推送，普通提交和 PR 不触发。
 
 ## 上线前仍需验证
 
