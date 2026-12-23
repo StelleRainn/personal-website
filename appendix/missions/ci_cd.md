@@ -28,7 +28,7 @@
 
 ## 如何复查第一阶段
 
-[Website CI](../../.github/workflows/ci.yml) 监听 `main`、`codex/**` 的推送和目标为 `main` 的拉取请求。第一次推送新分支、找不到比较基准或手动执行时跑全套检查，后续按实际文件差异选择检查。工作流只读仓库，测试后不推送镜像、不操作 ECS。工作流进入默认分支后才会提供手动运行入口。
+[Website CI](../../.github/workflows/ci.yml) 监听 `main`、`codex/**` 的推送和目标为 `main` 的拉取请求。新分支、缺失比较基准或手动执行时做全套检查，后续按文件差异选择检查。普通 CI 只读仓库，不推送镜像。工作流没有 ECS 访问权限。
 
 在装有 Docker Compose、Node 22.24.0、pnpm 10.34.10、Chrome、jq 及 OpenSSL 的开发机上，可从项目根目录复查。
 
@@ -45,7 +45,15 @@ bash scripts/check-image.sh
 
 - [首次 GitHub Actions 运行](https://github.com/StelleRainn/personal-website/actions/runs/51365053348)完成两份网关配置预检、依赖安装、只读 lint、主站 amd64 镜像构建及浏览器测试。ESLint 有 7 个既有警告，0 个错误。
 - 用本机临时镜像仓库和独立网络演练。部署目录只有原 Compose 文件和一份覆盖配置，覆盖镜像引用、容器名、网络及测试端口。使用 `--no-build --no-deps --pull always` 按 digest 切换主站，容器无源码挂载。把脚本请求故意改为返回 HTTP 200 的 HTML 后，浏览器检查失败。按原 digest 恢复后检查通过。
-- 这次演练的构建和部署共用本机 Docker 引擎，检验的是部署目录可以没有 Git 仓库，以及版本切换可行。临时演练脚本未接入生产。阿里云推拉、远端凭据、自动回滚和跨主机可达性仍需独立验证。
+- 本机演练共用一个 Docker 引擎，未接入生产。线上自动回滚仍待验证。
+
+### 阿里云镜像推拉
+
+[Actions 运行 51369047915](https://github.com/StelleRainn/personal-website/actions/runs/51369047915) 将已验证的 `linux/amd64` 镜像推送到主站 ACR 仓库。ECS 通过 Workbench 按 digest 拉取，提交标签匹配 `67a657f9432b`，未启动容器。
+
+- 测试标签 `ci-test-67a657f9432b-51369047915-1`
+- 三端一致的 digest `sha256:13c0c65968c1fb7f09a50fbaa5239cc3138f40a3b666cc2c3682c53374ac6c6e`
+- 只在 `codex/website-ci` 推送时，提交标题以 `ci(acr-test):` 开头且本次确实构建主站，才执行测试推送。需提前配置仅限该仓库的短期 `ACR_TRIAL_BEARER`，本次临时密钥已移除。普通提交和 PR 不触发推送。
 
 ## 上线前仍需验证
 
