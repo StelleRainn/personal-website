@@ -66,3 +66,35 @@ jobs:
       - name: Build and verify the production image locally
         if: steps.scope.outputs.site == 'true'
         run: bash scripts/check-image.sh
+
+      - name: Push the verified amd64 image to an ACR test tag
+        if: >-
+          github.event_name == 'push' &&
+          github.repository == 'StelleRainn/personal-website' &&
+          github.ref == 'refs/heads/codex/website-ci' &&
+          startsWith(github.event.head_commit.message, 'ci(acr-test):') &&
+          steps.scope.outputs.site == 'true'
+        timeout-minutes: 7
+        env:
+          ACR_TRIAL_BEARER: ${{ secrets.ACR_TRIAL_BEARER }}
+        run: |
+          set -euo pipefail
+          token=${ACR_TRIAL_BEARER:?Missing short-lived ACR authorization}
+          unset ACR_TRIAL_BEARER
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          repo='crpi-wwifswyqz8bp8ddb.cn-wulanchabu.personal.cr.aliyuncs.com/stellerainn/personal-website'
+          tag="ci-test-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          image="personal-website:ci-$GITHUB_SHA"
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          docker image save -o "$RUNNER_TEMP/website.tar" "$image"
+          skopeo copy --dest-registry-token "$token" --retry-times 2 --dest-precompute-digests \
+            --digestfile "$RUNNER_TEMP/website.digest" \
+            "docker-archive:$RUNNER_TEMP/website.tar" "docker://$repo:$tag"
+          unset token
+          digest=$(cat "$RUNNER_TEMP/website.digest")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'ACR_TEST_TAG=%s\nACR_TEST_DIGEST=%s\n' "$tag" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
