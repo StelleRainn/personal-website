@@ -13,3 +13,8 @@ logs
 Dockerfile
 docker-compose*.yml
 appendix
+deploy
+output
+scripts
+.playwright-cli
+.obsidian

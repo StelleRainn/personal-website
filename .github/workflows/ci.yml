@@ -1,0 +1,68 @@
+name: Website CI
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Decide which checks apply
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # New branches, manual runs and missing bases get the full suite.
+          site=true
+          infra=true
+          if [[ -n "$BASE" ]] && git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)README.md' \
+                ':(exclude)appendix/' ':(exclude)deploy/' ':(exclude)docker-compose.yml'; then
+              site=false
+            fi
+            if git diff --quiet --no-renames "$BASE" HEAD -- deploy/ docker-compose.yml scripts/ .github/workflows/; then
+              infra=false
+            fi
+          fi
+          echo "site=$site" >> "$GITHUB_OUTPUT"
+          echo "infra=$infra" >> "$GITHUB_OUTPUT"
+          echo "Website image: $site · Gateway and maintenance: $infra" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check Compose, scripts and gateway in isolation
+        if: steps.scope.outputs.infra == 'true'
+        run: bash scripts/check-deploy.sh
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: steps.scope.outputs.site == 'true'
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+
+      - name: Install locked dependencies and lint without edits
+        if: steps.scope.outputs.site == 'true'
+        run: |
+          npm install -g "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile
+          pnpm lint:check
+
+      - name: Build and verify the production image locally
+        if: steps.scope.outputs.site == 'true'
+        run: bash scripts/check-image.sh
