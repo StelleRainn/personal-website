@@ -38,3 +38,4 @@ coverage
 # Host-local release state, including the pinned rollback digest
 /docker-compose.override.yml
 /.website-release-*
+__pycache__/

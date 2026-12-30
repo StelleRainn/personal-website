@@ -52,7 +52,9 @@ jobs:
 
       - name: Rehearse website deployment and rollback in an isolated Compose project
         if: steps.scope.outputs.infra == 'true'
-        run: python3 -u scripts/test-release.py
+        run: |
+          python3 scripts/test-operator.py
+          python3 -u scripts/test-release.py
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: steps.scope.outputs.site == 'true'
@@ -76,14 +78,19 @@ jobs:
           github.event_name == 'push' &&
           github.repository == 'StelleRainn/personal-website' &&
           github.actor == github.repository_owner &&
-          github.ref == 'refs/heads/codex/website-ci' &&
-          startsWith(github.event.head_commit.message, 'ci(acr-test):') &&
+          ((github.ref == 'refs/heads/codex/website-ci' &&
+            startsWith(github.event.head_commit.message, 'ci(acr-test):')) ||
+            github.ref == 'refs/heads/main') &&
           steps.scope.outputs.site == 'true'
         timeout-minutes: 7
         env:
           ACR_TRIAL_BEARER: ${{ secrets[format('ACR_TRIAL_{0}', github.sha)] }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/main && -z "$ACR_TRIAL_BEARER" ]]; then
+            echo "Checks only. No short-lived grant for this commit."
+            exit 0
+          fi
           token=${ACR_TRIAL_BEARER:?Missing short-lived ACR authorization}
           unset ACR_TRIAL_BEARER
           if ! command -v skopeo >/dev/null; then

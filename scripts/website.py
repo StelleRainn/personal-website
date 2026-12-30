@@ -52,7 +52,7 @@ def main():
         print(reply["stderr"], file=sys.stderr)
     if reply.get("exit_code") != 0:
         sys.exit("Workbench release operation failed. Check the result before retrying.")
-    if not args.apply and "Already active" not in output:
+    if args.action != "status" and not args.apply and "Already active" not in output:
         stable = re.search(r"^STABLE (sha256:[0-9a-f]{64})$", output, re.M)
         if not stable:
             sys.exit("No stable version returned")

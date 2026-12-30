@@ -22,6 +22,7 @@ services:
       - "80:80"
       - "443:443"
     volumes:
+      - ./.website-release-switch:/etc/nginx/website-switch:ro
       - ./deploy/edge-nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./deploy/portfolio-routes.conf:/etc/nginx/snippets/portfolio-routes.conf:ro
       - ./deploy/certbot/conf:/etc/letsencrypt:ro

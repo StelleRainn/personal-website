@@ -55,6 +55,10 @@ class Release:
                  project=SERVICE, container=SERVICE, grace=55):
         self.root, self.repo, self.origin = root, repository, origin
         self.project, self.container, self.grace = project, container, grace
+        self.blue = container
+        self.service = SERVICE
+        self.switch_dir = root / ".website-release-switch"
+        self.slot = None
         self.override = root / "docker-compose.override.yml"
         self.http = build_opener(ProxyHandler({}))
 
@@ -103,7 +107,7 @@ class Release:
         live = json.loads(self.docker("container", "inspect", self.container))[0]
         labels = live["Config"]["Labels"]
         require(live["State"]["Running"] and labels["com.docker.compose.project"] == self.project
-                and labels["com.docker.compose.service"] == SERVICE, "Unexpected running service")
+                and labels["com.docker.compose.service"] == self.service, "Unexpected running service")
         image = self.image(live["Image"])
         # A local image ID is not a registry digest. Resolve the running image, never 'latest'.
         refs = [r for r in image["RepoDigests"] if r.startswith(self.repo + "@")]
@@ -116,8 +120,64 @@ class Release:
         return digest
 
     def document(self, state):
-        return {"services": {SERVICE: {"image": self.ref(state["current"])}},
-                "x-website-release": state}
+        if "slot" not in state:
+            return {"services": {SERVICE: {"image": self.ref(state["current"])}},
+                    "x-website-release": state}
+        require(state["slot"] in ("blue", "green"), "Unknown active slot")
+        services = self.slot_config(state["slot"], state["current"])
+        if state["previous"]:
+            services.update(self.slot_config(other(state["slot"]), state["previous"]))
+        return {"services": services, "x-website-release": state}
+
+    def slot_config(self, slot, digest):
+        if slot == "blue":
+            return {SERVICE: {"image": self.ref(digest)}}
+        return {SERVICE + "-green": {
+            "image": self.ref(digest), "platform": "linux/amd64", "restart": "always",
+            "container_name": self.blue + "-green", "networks": ["portfolio-public"]}}
+
+    def select(self, slot):
+        self.slot = slot
+        suffix = "-green" if slot == "green" else ""
+        self.container, self.service = self.blue + suffix, SERVICE + suffix
+
+    def prepare(self, state, recovery):
+        self.select(None)
+        enabled = self.switch_dir / "enabled"
+        if "slot" not in state and not enabled.exists():
+            require(not any((self.switch_dir / flag).exists() for flag in ("pair", "green", "auto")),
+                    "Unexpected switch markers")
+            return
+        require(not self.switch_dir.is_symlink() and enabled.is_file()
+                and enabled.read_text().strip() == "blue-green-v1", "Review switch directory")
+        for flag in ("green", "pair", "enabled"):
+            path = self.switch_dir / flag
+            require(not path.is_symlink() and (not path.exists() or path.is_file()), "Invalid marker")
+        state.setdefault("slot", "blue")
+        self.select(state["slot"])
+        if not recovery and not state["pending"]:
+            require((self.switch_dir / "green").exists() == (self.slot == "green"),
+                    "Gateway and release state disagree")
+            self.get("/", {"text/html"})
+
+    def baseline(self):
+        path = self.switch_dir / "auto"
+        require(self.slot and path.is_file() and not path.is_symlink(), "Automatic release disabled")
+        revision = path.read_text().strip()
+        require(REVISION.fullmatch(revision), "Invalid release baseline")
+        return revision
+
+    def mark(self, name, on):
+        path = self.switch_dir / name
+        if on:
+            path.touch(exist_ok=True)
+        else:
+            path.unlink(missing_ok=True)
+        fd = os.open(self.switch_dir, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def load(self):
         for other in ("compose.yml", "compose.yaml", "compose.override.yml",
@@ -133,7 +193,7 @@ class Release:
         require(isinstance(doc, dict) and "x-website-release" in doc,
                 "Refusing to overwrite an unmanaged override")
         state = doc["x-website-release"]
-        require(set(state) == {"current", "previous", "blocked", "pending"}
+        require(set(state) - {"slot"} == {"current", "previous", "blocked", "pending"}
                 and doc == self.document(state), "Refusing to overwrite an unmanaged override")
         for value in [state["previous"], state["pending"], *state["blocked"]]:
             if value is not None:
@@ -157,19 +217,34 @@ class Release:
         config = json.loads(self.compose("-f", "-", "config", "--format", "json",
                                          stdin=candidate.encode()))
         site = config["services"][SERVICE]
-        require(site["container_name"] == self.container and site["image"] == self.ref(digest)
+        require(site["container_name"] == self.blue and site["image"] == self.ref(digest)
                 and site["platform"] == "linux/amd64" and not site.get("volumes")
                 and not site.get("privileged"), "Unexpected site configuration")
         return candidate
+
+    def direct(self, path, types):
+        # Check the real Nginx response inside the standby, without exposing a port.
+        result = subprocess.run(["docker", "exec", self.container, "wget", "-S", "-O", "-",
+                                 "http://127.0.0.1" + path], capture_output=True, timeout=8)
+        headers = result.stderr.decode(errors="replace")
+        statuses = re.findall(r"HTTP/[0-9.]+ (\d+)", headers)
+        mime = re.search(r"Content-Type:\s*([^;\s]+)", headers, re.I)
+        require(result.returncode == 0 and statuses == ["200"] and mime and mime[1] in types,
+                "Standby HTTP check failed for " + path)
+        return result.stdout
 
     def get(self, path, types):
         url = self.origin + path
         with self.http.open(url, timeout=4) as response:
             require(response.status == 200 and response.url == url and
                     response.headers.get_content_type() in types, "Bad HTTP response for " + path)
+            if self.slot:
+                require(response.headers.get("X-Website-Slot") == self.slot,
+                        "Gateway is not serving the selected slot")
             return response.read(16 * 1024 * 1024)
 
-    def probe(self):
+    def probe(self, direct=False):
+        fetch = self.direct if direct else self.get
         # Compare against the selected container, not just a 200 from the gateway's previous upstream.
         root = "/usr/share/nginx/html"
         index = self.docker("exec", self.container, "cat", root + "/index.html")
@@ -178,13 +253,44 @@ class Release:
         require(b'id="app"' in index and any("text/javascript" in t for t in parser.assets.values())
                 and any("text/css" in t for t in parser.assets.values()), "Missing SPA entry points")
         for route in ("/", "/collection", "/project/bookshelf"):
-            require(self.get(route, {"text/html"}) == index, "Wrong HTML for " + route)
+            require(fetch(route, {"text/html"}) == index, "Wrong HTML for " + route)
         for path, types in parser.assets.items():
             require(re.fullmatch(r"/assets/[\w.-]+\.(js|css)", path), "Unexpected asset path")
-            data = self.get(path, types)
+            data = fetch(path, types)
             require(data and not data.lstrip().startswith(b"<") and
                     data == self.docker("exec", self.container, "cat", root + path),
                     "Invalid or stale asset " + path)
+
+    def activate(self, slot, digest):
+        self.select(slot)
+        require(self.current() == digest, "Wrong slot image")
+        self.mark("green", slot == "green")
+        self.probe()
+
+    def warm(self, digest):
+        slot = other(self.slot)
+        self.select(slot)
+        spec = json.dumps({"services": self.slot_config(slot, digest)}).encode()
+        config = json.loads(self.compose("-f", "-", "config", "--format", "json", stdin=spec))
+        site = config["services"][self.service]
+        require(site["image"] == self.ref(digest) and site["container_name"] == self.container
+                and not site.get("volumes") and not site.get("privileged")
+                and not site.get("ports") and set(site["networks"]) == {"portfolio-public"},
+                "Unexpected standby configuration")
+        self.mark("pair", False)
+        self.compose("-f", "-", "up", "-d", "--no-build", "--pull", "never", "--no-deps",
+                     self.service, stdin=spec, timeout=90)
+        require(self.current() == digest, "Unexpected standby digest")
+        # Wait for the gateway's short-lived DNS cache to expire after reusing a slot.
+        time.sleep(2)
+        self.probe(direct=True)
+
+    def stage(self, digest, baseline):
+        self.warm(digest)
+        if baseline:
+            require(self.baseline() == baseline, "Automatic release approval revoked")
+        self.mark("pair", True)
+        self.activate(self.slot, digest)
 
     def switch(self, digest):
         candidate = self.check_config(digest)
@@ -201,9 +307,12 @@ class Release:
                     raise
                 time.sleep(2)
 
-    def run(self, action, digest=None, revision=None, apply=None):
+    def run(self, action, digest=None, revision=None, apply=None, baseline=None):
         with exclusive(self.root):
             state = self.load()
+            self.prepare(state, action == "recover")
+            if baseline:
+                require(self.baseline() == baseline, "Automatic release approval changed")
             old = state["current"]
             print(f"STABLE {old}", flush=True)
             if state["pending"]:
@@ -211,6 +320,14 @@ class Release:
                 if apply:
                     require(apply == old, "Stale recovery request")
                     self.restore(state)
+                return
+            if action == "status":
+                require(self.slot and self.current() == old, "Blue-green gateway not enabled")
+                revision = self.image(self.ref(old))["Config"]["Labels"].get("org.opencontainers.image.revision", "")
+                require(REVISION.fullmatch(revision), "Missing deployed revision")
+                print("REVISION", revision)
+                if (self.switch_dir / "auto").exists():
+                    print("BASELINE", self.baseline())
                 return
             require(action in ("deploy", "rollback"), "No interrupted change to recover")
             require(self.current() == old, "Running container differs from the recorded version")
@@ -248,8 +365,14 @@ class Release:
             state["pending"] = digest
             self.save(state)
             try:
-                self.switch(digest)
-                self.save(dict(state, current=digest, previous=old, pending=None))
+                if self.slot:
+                    self.stage(digest, baseline)
+                else:
+                    self.switch(digest)
+                committed = dict(state, current=digest, previous=old, pending=None)
+                if self.slot:
+                    committed["slot"] = self.slot
+                self.save(committed)
             except (Exception, KeyboardInterrupt) as error:
                 print(f"FAILED {digest}: {error}", file=sys.stderr, flush=True)
                 self.restore(state)
@@ -260,18 +383,42 @@ class Release:
         digest = state["current"]
         print("RESTORING", digest, flush=True)
         self.image(self.ref(digest))
-        self.switch(digest)
-        self.save(dict(state, blocked=state["blocked"] + [state["pending"]], pending=None))
+        if self.slot:
+            self.mark("pair", False)
+            self.activate(state["slot"], digest)
+        else:
+            self.switch(digest)
+        blocked = list(dict.fromkeys([*state["blocked"], state["pending"]]))
+        self.save(dict(state, blocked=blocked, pending=None))
+        if self.slot and state["previous"] and state["previous"] not in blocked:
+            # A rejected candidate may have displaced the earlier version's hashed assets.
+            # Restore those only after the known-good site is serving again.
+            try:
+                self.warm(state["previous"])
+                self.mark("pair", True)
+            except Exception as exc:
+                print(f"WARNING: previous assets unavailable: {exc}", file=sys.stderr)
+            finally:
+                self.select(state["slot"])
         print("RESTORED", digest, flush=True)
+
+
+def other(slot):
+    return "green" if slot == "blue" else "blue"
 
 
 def arguments():
     parser = argparse.ArgumentParser(description="Preview a main site release by default")
-    parser.add_argument("action", choices=("deploy", "rollback", "recover"))
+    parser.add_argument("action", choices=("deploy", "rollback", "recover", "status"))
     parser.add_argument("digest", nargs="?")
     parser.add_argument("revision", nargs="?")
     parser.add_argument("--apply", metavar="EXPECTED_STABLE_DIGEST")
+    parser.add_argument("--baseline", help="Require an approved automatic release baseline")
     args = parser.parse_args()
+    if args.baseline is not None and (not REVISION.fullmatch(args.baseline) or args.action != "deploy"):
+        parser.error("Only deploy accepts an infrastructure baseline SHA")
+    if args.action == "status" and args.apply:
+        parser.error("status is read-only")
     if args.action == "deploy" and not (args.digest and args.revision):
         parser.error("deploy requires a registry digest and full Git commit SHA")
     if args.action != "deploy" and (args.digest or args.revision):

@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+from urllib.request import ProxyHandler, build_opener
+from unittest.mock import patch
 import unittest
 import uuid
 from pathlib import Path
@@ -55,9 +58,29 @@ class ReleaseTest(unittest.TestCase):
                       "platform": "linux/amd64", "build": ".", "ports": [f"127.0.0.1:{endpoint}:80"]},
             "sentinel": {"image": self.repo + ":legacy", "platform": "linux/amd64"}
         }}
+        if self._testMethodName == "test_rolling":
+            self.setup_gateway(spec, endpoint)
         (self.root / "docker-compose.yml").write_text(json.dumps(spec))
-        self.addCleanup(self.site.compose, "down", "--timeout", "3")
+        self.addCleanup(self.site.compose, "down", "--remove-orphans", "--timeout", "3")
         self.site.compose("up", "-d", "--no-build", "--pull", "never")
+
+    def setup_gateway(self, spec, endpoint):
+        site = self.site
+        site.switch_dir.mkdir()
+        (site.switch_dir / "enabled").write_text("blue-green-v1")
+        spec["networks"] = {"portfolio-public": {}}
+        service = spec["services"][SERVICE]
+        service.pop("ports")
+        service["networks"] = ["portfolio-public"]
+        conf = self.root / "gateway.conf"
+        conf.write_text("map $http_upgrade $connection_upgrade { default upgrade; '' close; }\n"
+                        "server {listen 80; include /etc/nginx/snippets/portfolio-routes.conf;}")
+        spec["services"]["gateway"] = {
+            "image": "nginx:1.27-alpine", "networks": ["portfolio-public"],
+            "depends_on": [SERVICE], "ports": [f"127.0.0.1:{endpoint}:80"], "volumes": [
+                f"{conf}:/etc/nginx/conf.d/default.conf:ro",
+                f"{ROOT}/deploy/portfolio-routes.conf:/etc/nginx/snippets/portfolio-routes.conf:ro",
+                f"{site.switch_dir}:/etc/nginx/website-switch:ro"]}
 
     def build(self, version, revision=None, broken=False):
         ref = self.repo + ":" + version
@@ -76,7 +99,8 @@ class ReleaseTest(unittest.TestCase):
             dockerfile = ("FROM nginx:1.27-alpine\n"
                           "COPY default.conf /etc/nginx/conf.d/default.conf\n"
                           "COPY index.html /usr/share/nginx/html/\n"
-                          "COPY app.js style.css /usr/share/nginx/html/assets/\n")
+                          "COPY app.js style.css /usr/share/nginx/html/assets/\n"
+                          f"COPY app.js /usr/share/nginx/html/assets/page-{version:0<8}.js\n")
             if revision:
                 dockerfile += f"LABEL org.opencontainers.image.revision={revision}\n"
             (files / "Dockerfile").write_text(dockerfile)
@@ -87,6 +111,86 @@ class ReleaseTest(unittest.TestCase):
         self.assertRegex(digest, "^sha256:[0-9a-f]{64}$")
         docker("pull", "--platform", "linux/amd64", self.repo + "@" + digest)
         return digest
+
+    def test_rolling(self):
+        site = self.site
+        time.sleep(2)
+        site.probe()
+        stable = site.current()
+        self.assertEqual(stable, self.first)
+        site.save(site.load())
+        gateway = site.compose("ps", "-q", "gateway")
+        sibling = site.compose("ps", "-q", "sentinel")
+        initial_id = site.compose("ps", "-q", SERVICE)
+        stop = threading.Event()
+        failures, responses = [], []
+        http = build_opener(ProxyHandler({}))
+
+        def traffic():
+            while not stop.is_set():
+                try:
+                    with http.open(site.origin + "/", timeout=3) as reply:
+                        html = reply.read()
+                        self.assertTrue(b"legacy" in html or b"second" in html)
+                        responses.append(reply.headers.get("X-Website-Slot"))
+                    with http.open(site.origin + "/assets/app.js", timeout=3) as reply:
+                        self.assertTrue(reply.read().startswith(b"window.version="))
+                except Exception as exc:
+                    failures.append(str(exc))
+                stop.wait(0.05)
+
+        worker = threading.Thread(target=traffic)
+        worker.start()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "disabled"):
+                site.run("deploy", self.good, "a" * 40, stable, baseline="c" * 40)
+            (site.switch_dir / "auto").write_text("c" * 40)
+            with self.assertRaisesRegex(RuntimeError, "approval changed"):
+                site.run("deploy", self.good, "a" * 40, stable, baseline="d" * 40)
+            site.run("deploy", self.good, "a" * 40, stable, baseline="c" * 40)
+            site.run("status")
+            self.assertEqual(site.load()["slot"], "green")
+            self.assertEqual(site.current(), self.good)
+            self.assertEqual(site.compose("ps", "-q", SERVICE), initial_id)
+            with http.open(site.origin + "/assets/page-legacy00.js") as reply:
+                self.assertIn(b"legacy", reply.read())
+            with self.assertRaisesRegex(RuntimeError, "Stale"):
+                site.run("deploy", self.bad, "b" * 40, stable)
+            with self.assertRaisesRegex(RuntimeError, "Previous version restored"):
+                site.run("deploy", self.bad, "b" * 40, self.good)
+            self.assertIn(self.bad, site.load()["blocked"])
+            self.assertEqual(site.current(), self.good)
+            with http.open(site.origin + "/assets/page-legacy00.js") as reply:
+                self.assertIn(b"legacy", reply.read())
+            site.run("rollback", apply=self.good)
+            self.assertEqual(site.current(), self.first)
+            probe = site.probe
+
+            def fail_after_promotion(direct=False):
+                if not direct and site.slot == "green":
+                    raise RuntimeError("simulated public probe failure")
+                probe(direct=direct)
+
+            with patch.object(site, "probe", fail_after_promotion):
+                with self.assertRaisesRegex(RuntimeError, "Previous version restored"):
+                    site.run("deploy", self.good, "a" * 40, stable)
+            self.assertEqual(site.load()["current"], stable)
+            self.assertFalse((site.switch_dir / "green").exists())
+            site.save(dict(site.load(), pending=self.good))
+            site.mark("green", True)
+            site.run("recover", apply=stable)
+            self.assertFalse((site.switch_dir / "green").exists())
+            self.assertIsNone(site.load()["pending"])
+            site.probe()
+        finally:
+            stop.set()
+            worker.join()
+        self.assertEqual(gateway, site.compose("ps", "-q", "gateway"))
+        self.assertEqual(sibling, site.compose("ps", "-q", "sentinel"))
+        self.assertEqual(set(responses), {"blue", "green"})
+        self.assertGreater(len(responses), 10)
+        self.assertEqual(failures[:5], [])
+        print(f"PASS: {len(responses)} HTML + JS pairs, no failed requests, old assets, rollback and recovery")
 
     def test_lifecycle(self):
         site = self.site
