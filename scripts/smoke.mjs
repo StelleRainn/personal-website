@@ -42,6 +42,7 @@ try {
   const visit = async (path) => {
     const response = await page.goto(path, { waitUntil: 'domcontentloaded' })
     assert.equal(response.status(), 200, path)
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN', path)
     assert.deepEqual(problems, [])
   }
   await visit('/')
