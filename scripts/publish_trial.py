@@ -190,13 +190,32 @@ def ship(apply):
         print("PLAN ONLY. To push, verify and deploy this revision use pnpm ship:website --apply " + sha)
         return
     check(sha == apply, "Reviewed SHA changed")
-    run_id, api = publish("main", (parent, sha))
-    digest = await_image(run_id, api, sha)
-    check(status() == (stable, revision, baseline) and remote_main() == sha and git("rev-parse", "HEAD") == sha
-          and not git("status", "--porcelain"), "State changed during CI. Deployment skipped.")
-    subprocess.run(["python3", "-B", "scripts/website.py", "deploy", digest, sha, "--apply", stable,
-                    "--baseline", baseline], check=True)
-    check(status() == (digest, sha, baseline), "Recheck ECS. Final status differs.")
+    monitored_delivery(parent, sha, stable, revision, baseline)
+
+
+def monitored_delivery(parent, sha, stable, revision, baseline):
+    # Register before pushing. The server can alert even if this workstation disappears.
+    run = os.urandom(16).hex()
+
+    def report(event):
+        subprocess.run(["python3", "-B", "scripts/website.py", "watch", event, run], check=True)
+
+    report("start")
+    try:
+        run_id, api = publish("main", (parent, sha))
+        digest = await_image(run_id, api, sha)
+        check(status() == (stable, revision, baseline) and remote_main() == sha and git("rev-parse", "HEAD") == sha
+              and not git("status", "--porcelain"), "State changed during CI. Deployment skipped.")
+        subprocess.run(["python3", "-B", "scripts/website.py", "deploy", digest, sha, "--apply", stable,
+                        "--baseline", baseline], check=True)
+        check(status() == (digest, sha, baseline), "Recheck ECS. Final status differs.")
+    except BaseException:
+        try:
+            report("failure")
+        except BaseException:
+            print("Monitor unreachable. Check ECS for an unfinished release.", file=sys.stderr)
+        raise
+    report("success")
 
 
 if __name__ == "__main__":

@@ -29,22 +29,35 @@ def workbench(*args):
     return data
 
 
-def main():
-    args = release.arguments()
-    for pattern, value in [(release.DIGEST, args.digest), (release.DIGEST, args.apply),
-                           (release.REVISION, args.revision)]:
-        if value is not None and not pattern.fullmatch(value):
-            sys.exit("Use a full sha256 digest or full Git revision")
+def instance():
     addresses = set(socket.gethostbyname_ex("stellerainn.com")[2])
     result = workbench("list", "ecs", "--status", "Running")
     instances = result["instances"] if isinstance(result, dict) else result
     matches = [i["instance_id"] for i in instances if i.get("public_ip") in addresses]
     if len(matches) != 1 or len(addresses) != 1:
         sys.exit("Unable to identify a unique running ECS for stellerainn.com")
+    return matches[0]
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "watch":
+        event, run = sys.argv[2:]
+        if event not in ("start", "success", "failure") or not re.fullmatch(r"[a-f0-9]{32}", run):
+            sys.exit("Unexpected release monitor event")
+        reply = workbench("exec", "--instance-id", instance(), "--timeout", "45", "--command",
+                          f"python3 -I /opt/website-monitor/watch.py {event} {run}")
+        if reply.get("exit_code") != 0:
+            sys.exit("Check the release monitor and any unfinished delivery on ECS.")
+        return
+    args = release.arguments()
+    for pattern, value in [(release.DIGEST, args.digest), (release.DIGEST, args.apply),
+                           (release.REVISION, args.revision)]:
+        if value is not None and not pattern.fullmatch(value):
+            sys.exit("Use a full sha256 digest or full Git revision")
     # Deliver the controller through stdin. No SSH ingress, git pull or script installation.
     script = Path(release.__file__).read_text()
     command = f"python3 -I - {shlex.join(sys.argv[1:])} <<'WEBSITE_PY'\n{script}\nWEBSITE_PY"
-    reply = workbench("exec", "--instance-id", matches[0], "--timeout",
+    reply = workbench("exec", "--instance-id", instance(), "--timeout",
                       "900" if args.apply else "60", "--command", command)
     output = reply.get("stdout") or reply.get("output", "")
     print(output, end="")

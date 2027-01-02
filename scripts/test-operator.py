@@ -2,7 +2,7 @@
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.dont_write_bytecode = True
 import publish_trial as op
@@ -66,13 +66,28 @@ class Operator(unittest.TestCase):
             status.side_effect = [STATUS]
             with self.assertRaises(SystemExit):
                 op.ship(SHA)
-            apply.assert_not_called()
+            events = [c.args[0][4] for c in apply.call_args_list]
+            self.assertEqual(events, ["start", "failure"] * 3)
+            for a, b in zip(apply.call_args_list[::2], apply.call_args_list[1::2]):
+                self.assertEqual(a.args[0][-1], b.args[0][-1])
+            apply.reset_mock()
             wait.side_effect = None
             main.side_effect = [PARENT, SHA]
             status.side_effect = [STATUS, STATUS, (NEW, SHA, PARENT)]
             op.ship(SHA)
-            apply.assert_called_once_with(["python3", "-B", "scripts/website.py", "deploy", NEW, SHA,
-                                           "--apply", OLD, "--baseline", PARENT], check=True)
+            prefix = ["python3", "-B", "scripts/website.py"]
+            key = apply.call_args_list[0].args[0][-1]
+            self.assertRegex(key, r"^[a-f0-9]{32}$")
+            self.assertEqual(apply.call_args_list, [
+                call(prefix + ["watch", "start", key], check=True),
+                call(prefix + ["deploy", NEW, SHA, "--apply", OLD, "--baseline", PARENT], check=True),
+                call(prefix + ["watch", "success", key], check=True),
+            ])
+            push.reset_mock()
+            apply.side_effect = subprocess.CalledProcessError(1, "watch")
+            with self.assertRaises(subprocess.CalledProcessError):
+                op.monitored_delivery(PARENT, SHA, OLD, LIVE, PARENT)
+            push.assert_not_called()
 
 
 if __name__ == "__main__":
